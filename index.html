@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Depth Measurement (Camera + LiDAR Ready)</title>
+<style>
+body { margin:0; background:#111; color:#eee; font-family:system-ui,sans-serif; }
+#container { position:relative; width:100vw; height:100vh; overflow:hidden; }
+video { position:absolute; top:0; left:0; width:100%; height:100%; object-fit:cover; }
+#overlayDot { position:absolute; width:20px; height:20px; border-radius:50%; border:2px solid lime; transform:translate(-50%,-50%); display:none; pointer-events:none; }
+#ui { position:absolute; top:12px; right:12px; z-index:50; background:rgba(0,0,0,.5); padding:12px; border-radius:8px; }
+button { padding:8px 12px; margin-top:8px; width:100%; border:none; border-radius:6px; background:#0a84ff; color:white; font-size:15px; cursor:pointer; }
+button:hover { background:#006be6; }
+#message { margin-top:8px; font-size:13px; color:#cfc; }
+#result { margin-top:8px; font-weight:bold; font-size:16px; }
+</style>
+</head>
+<body>
+
+<div id="container">
+  <video id="video" autoplay playsinline muted></video>
+  <div id="overlayDot"></div>
+  <div id="ui">
+    <button id="startButton">Start Depth Camera</button>
+    <div id="message">Click "Start Depth Camera" to begin.</div>
+    <div id="result"></div>
+  </div>
+</div>
+
+<script>
+const video = document.getElementById('video');
+const msg = t => document.getElementById('message').innerText = t;
+const res = t => document.getElementById('result').innerText = t;
+
+async function requestCamera() {
+  msg('Requesting camera permission...');
+  let stream = null;
+
+  try {
+    // First request minimal access to ensure Chrome prompts the user
+    stream = await navigator.mediaDevices.getUserMedia({ video: true });
+  } catch (e) {
+    console.warn('Initial permission request failed:', e);
+  }
+
+  // Stop previous stream if any (to avoid conflict)
+  if (stream) {
+    stream.getTracks().forEach(t => t.stop());
+  }
+
+  // Try environment (rear) camera first
+  const constraints = {
+    video: {
+      facingMode: { ideal: 'environment' },
+      width: { ideal: 1280 },
+      height: { ideal: 720 }
+    },
+    audio: false
+  };
+
+  try {
+    const newStream = await navigator.mediaDevices.getUserMedia(constraints);
+    video.srcObject = newStream;
+    await video.play();
+    msg('✅ Camera access granted.');
+    return newStream;
+  } catch (err) {
+    console.warn('Environment camera failed:', err);
+
+    // Fallback: try user-facing camera
+    try {
+      const fallbackStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      video.srcObject = fallbackStream;
+      await video.play();
+      msg('✅ Using front camera as fallback.');
+      return fallbackStream;
+    } catch (err2) {
+      console.error('Both camera attempts failed:', err2);
+      msg('❌ Camera access denied or unavailable. Please check browser settings.');
+      return null;
+    }
+  }
+}
+
+// --- Depth Estimation Fallback (ML-based) ---
+async function startDepthEstimation(stream) {
+  msg('Loading TensorFlow.js model...');
+  await loadScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-core');
+  await loadScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-webgl');
+  await loadScript('https://cdn.jsdelivr.net/npm/@tensorflow-models/depth-estimation');
+  await tf.setBackend('webgl'); await tf.ready();
+
+  const modelName = depthEstimation.SupportedModels.ARPortraitDepth;
+  const estimator = await depthEstimation.createEstimator(modelName);
+  msg('Depth model ready. Tap video to measure relative depth.');
+
+  document.getElementById('container').onclick = async (ev) => {
+    const rect = video.getBoundingClientRect();
+    const x = ev.clientX - rect.left;
+    const y = ev.clientY - rect.top;
+    const nx = x / rect.width;
+    const ny = y / rect.height;
+
+    const depthMap = await estimator.estimateDepth(video);
+    const arr = await depthMap.toArray();
+    const h = arr.length, w = arr[0].length;
+    const px = Math.floor(nx * w), py = Math.floor(ny * h);
+    const depthValue = arr[py][px];
+    res(`Relative depth: ${depthValue.toFixed(3)} (calibrate for meters)`);
+
+    const dot = document.getElementById('overlayDot');
+    dot.style.left = ev.clientX + 'px';
+    dot.style.top = ev.clientY + 'px';
+    dot.style.display = 'block';
+  };
+}
+
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.onload = resolve;
+    s.onerror = reject;
+    document.head.appendChild(s);
+  });
+}
+
+document.getElementById('startButton').addEventListener('click', async () => {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    msg('❌ Camera API not supported in this browser.');
+    return;
+  }
+
+  if (location.protocol !== 'https:' && location.hostname !== 'localhost') {
+    msg('⚠️ You must run this over HTTPS or localhost.');
+    return;
+  }
+
+  const stream = await requestCamera();
+  if (stream) await startDepthEstimation(stream);
+});
+</script>
+</body>
+</html>
